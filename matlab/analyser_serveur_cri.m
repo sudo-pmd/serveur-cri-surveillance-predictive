@@ -197,42 +197,51 @@ function res = analyser_serveur_cri(fichier_csv, scenario, utiliser_supabase, fi
         end
     end
 
+    % Les pannes s'installent progressivement : l'amplitude monte en douceur (courbe en S)
+    % pour que le dashboard passe par Vigilance AVANT l'alerte critique.
     switch lower(char(scenario))
         case 'normal'
             % Aucune injection
 
         case 'panne_thermique'
             dt_min = (t(idx_debut:N) - t(idx_debut)) / 60.0;
-            temp(idx_debut:N)    = temp(idx_debut:N) + 0.75 * dt_min;
-            vent(idx_debut:N)    = max(15.0, vent(idx_debut:N) - 0.25 * dt_min);
-            son_moy(idx_debut:N) = son_moy(idx_debut:N) + 0.45 * dt_min;
-            son_max(idx_debut:N) = son_max(idx_debut:N) + 0.55 * dt_min;
+            s_m = montee_progressive(dt_min, 5);
+            temp(idx_debut:N)    = temp(idx_debut:N) + 0.75 * dt_min .* s_m;
+            vent_new             = vent(idx_debut:N) - 0.25 * dt_min .* s_m;
+            vent(idx_debut:N)    = min(vent(idx_debut:N), max(15.0, vent_new));
+            son_moy(idx_debut:N) = son_moy(idx_debut:N) + 0.45 * dt_min .* s_m;
+            son_max(idx_debut:N) = son_max(idx_debut:N) + 0.55 * dt_min .* s_m;
 
         case 'usure_ventilateur'
             dt_min = (t(idx_debut:N) - t(idx_debut)) / 60.0;
-            son_moy(idx_debut:N) = son_moy(idx_debut:N) + 0.65 * dt_min;
-            son_max(idx_debut:N) = son_max(idx_debut:N) + 0.80 * dt_min;
-            temp(idx_debut:N)    = temp(idx_debut:N) + 0.20 * dt_min;
+            s_m = montee_progressive(dt_min, 5);
+            son_moy(idx_debut:N) = son_moy(idx_debut:N) + 0.65 * dt_min .* s_m;
+            son_max(idx_debut:N) = son_max(idx_debut:N) + 0.80 * dt_min .* s_m;
+            temp(idx_debut:N)    = temp(idx_debut:N) + 0.20 * dt_min .* s_m;
 
         case 'saturation_stockage'
             dt_min = (t(idx_debut:N) - t(idx_debut)) / 60.0;
-            disk_go(idx_debut:N) = max(5.0, disk_go(idx_debut:N) - 14.5 * dt_min);
+            s_m = montee_progressive(dt_min, 5);
+            disk_go(idx_debut:N) = max(5.0, disk_go(idx_debut:N) - 14.5 * dt_min .* s_m);
 
         case 'cyber_minage'
             dt_min = (t(idx_debut:N) - t(idx_debut)) / 60.0;
-            cpu(idx_debut:N)   = cpu(idx_debut:N) + 3.8;
-            puiss(idx_debut:N) = puiss(idx_debut:N) + 28.0;
-            temp(idx_debut:N)  = temp(idx_debut:N) + 0.18 * dt_min;
+            s_m = montee_progressive(dt_min, 8);
+            cpu(idx_debut:N)   = cpu(idx_debut:N) + 3.8 * s_m;
+            puiss(idx_debut:N) = puiss(idx_debut:N) + 28.0 * s_m;
+            temp(idx_debut:N)  = temp(idx_debut:N) + 0.18 * dt_min .* s_m;
 
         case 'cyber_ddos'
             idx_vec = (idx_debut:N)';
-            net_in(idx_vec) = net_in(idx_vec) + 35.0 + 5.0 * sin(idx_vec);
-            cpu(idx_vec)    = cpu(idx_vec) + 1.4;
+            s_m = montee_progressive((t(idx_vec) - t(idx_debut)) / 60.0, 6);
+            net_in(idx_vec) = net_in(idx_vec) + (35.0 + 5.0 * sin(idx_vec)) .* s_m;
+            cpu(idx_vec)    = cpu(idx_vec) + 1.4 * s_m;
 
         case 'cyber_bruteforce'
             idx_vec = (idx_debut:N)';
-            ssh_echec(idx_vec) = ssh_echec(idx_vec) + 24.0 + 4.0 * sin(idx_vec);
-            cpu(idx_vec)       = cpu(idx_vec) + 0.6;
+            s_m = montee_progressive((t(idx_vec) - t(idx_debut)) / 60.0, 6);
+            ssh_echec(idx_vec) = ssh_echec(idx_vec) + (24.0 + 4.0 * sin(idx_vec)) .* s_m;
+            cpu(idx_vec)       = cpu(idx_vec) + 0.6 * s_m;
     end
 
     % 6. Normalisation et scores (Mahalanobis 7 canaux + Cyber)
@@ -272,7 +281,8 @@ function res = analyser_serveur_cri(fichier_csv, scenario, utiliser_supabase, fi
     fenetre_rul = 30; % 10 minutes glissantes (30 * 20 s)
     for i = fenetre_rul:N
         idx_w  = (i - fenetre_rul + 1) : i;
-        tw_min = t(idx_w) / 60.0;
+        % Temps centre sur l'instant courant : meme pente, mais polyfit reste bien conditionne
+        tw_min = (t(idx_w) - t(i)) / 60.0;
 
         % A. RUL Thermique
         yw = temp_lisse(idx_w);
@@ -334,17 +344,24 @@ function res = analyser_serveur_cri(fichier_csv, scenario, utiliser_supabase, fi
     % 8. Confirmation sur 3 fenetres consecutives et diagnostic
     brut_alerte = (score_mahal > seuil_mahal) | (score_cyber > seuil_cyber) | ...
                   (~isnan(rul_globale) & rul_globale < 30);
+    % Pre-alerte : une RUL sous 90 min declenche la Vigilance bien avant la panne.
+    % Alerte critique : alerte confirmee 3 fois ET severe (score > 1,5 x seuil ou RUL < 30 min).
+    pre_alerte = ~isnan(rul_globale) & rul_globale < 90;
+    severe = (score_mahal > 1.5 * seuil_mahal) | (score_cyber > 1.5 * seuil_cyber) | ...
+             (~isnan(rul_globale) & rul_globale < 30);
     etat_alerte  = zeros(N, 1);
     indice_sante = zeros(N, 1);
     causes       = strings(N, 1);
 
     for i = 1:N
         if brut_alerte(i)
-            if i >= 3 && brut_alerte(i-1) && brut_alerte(i-2)
+            if i >= 3 && brut_alerte(i-1) && brut_alerte(i-2) && severe(i)
                 etat_alerte(i) = 2;
             else
                 etat_alerte(i) = 1;
             end
+        elseif pre_alerte(i)
+            etat_alerte(i) = 1;
         end
         indice_sante(i) = max(0, min(100, round(100 * exp(-max(0, score_mahal(i) - 2.0) / 15.0))));
         causes(i) = diagnostiquer_cause(Z(i, :), pente_C_min(i), rul_thermique(i), ...
@@ -402,6 +419,12 @@ function res = analyser_serveur_cri(fichier_csv, scenario, utiliser_supabase, fi
 end
 
 %% Fonctions utilitaires locales
+
+function s = montee_progressive(dt_min, duree_min)
+% Facteur 0 -> 1 en S (smoothstep) sur duree_min minutes : la panne demarre doucement.
+    x = min(1, max(0, dt_min ./ duree_min));
+    s = x .* x .* (3 - 2 * x);
+end
 
 function f = choisir_fichier_csv_defaut()
     candidats = { ...
@@ -551,11 +574,11 @@ function cause = diagnostiquer_cause(z_vec, pente_temp, rul_th, rul_dk, rul_rm, 
         cause = "Charge CPU et puissance elevees sans trafic reseau (suspicion minage)";
     elseif z_vec(6) > 3.5 && z_vec(4) < 1.5
         cause = "Hausse sonore sans acceleration ventilateur (usure roulement probable)";
-    elseif ~isnan(rul_dk) && rul_dk < 45
+    elseif ~isnan(rul_dk) && rul_dk < 90
         cause = "Saturation rapide de l'espace Datastore (purge ou extension requise)";
-    elseif ~isnan(rul_rm) && rul_rm < 45
+    elseif ~isnan(rul_rm) && rul_rm < 90
         cause = "Saturation rapide du Swap memoire (fuite memoire ou surcharge VM)";
-    elseif pente_temp > 0.25 || z_vec(3) > 3.5 || (~isnan(rul_th) && rul_th < 30)
+    elseif pente_temp > 0.25 || z_vec(3) > 3.5 || (~isnan(rul_th) && rul_th < 90)
         cause = "Derive thermique persistante (obstruction flux d'air ou refroidissement)";
     else
         cause = "Rupture de correlation multivariee detectee entre les capteurs";

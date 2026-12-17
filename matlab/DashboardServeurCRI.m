@@ -405,7 +405,10 @@ function DashboardServeurCRI()
             z_now(~isfinite(z_now)) = 0;
             mahal_v = sqrt(max(0, (z_now * S.res_base.inv_cov) * z_now'));
             seuil_m = S.res_base.seuil_mahal;
-            cyber_v = max(abs([z_now(1), z_now(5), z_now(7)]));
+            % Meme formule que analyser_serveur_cri pour que le seuil cyber (3.5) reste comparable
+            cyber_v = max(0, z_now(1) - 0.6 * max(0, z_now(5))) ...
+                    + 0.7 * max(0, z_now(5) - 3.0) ...
+                    + 0.8 * max(0, z_now(7) - 2.5);
 
             t_rel_s = seconds(datetime('now', 'TimeZone', 'UTC') - S.t0_utc);
             t_min_v = t_rel_s / 60.0;
@@ -447,7 +450,7 @@ function DashboardServeurCRI()
                 yw = S.live_buf_temp(idx_w);
                 m_ok = isfinite(tw) & isfinite(yw);
                 if sum(m_ok) >= 3 && (max(tw(m_ok)) - min(tw(m_ok))) > 0.05
-                    pf = polyfit(tw(m_ok), yw(m_ok), 1);
+                    pf = polyfit(tw(m_ok) - max(tw(m_ok)), yw(m_ok), 1);
                     pente_v = pf(1);
                     if pente_v > 0.05 && isfinite(temp_v) && temp_v < S.res_base.TEMP_CRITIQUE
                         rul_th = (S.res_base.TEMP_CRITIQUE - temp_v) / pente_v;
@@ -464,7 +467,7 @@ function DashboardServeurCRI()
             nb = numel(S.live_buf_brut);
             if ~alerte_brut
                 etat_code = 0; etat_txt = 'Normal'; cause_txt = 'Fonctionnement nominal';
-            elseif nb >= 3 && all(S.live_buf_brut(end-2:end))
+            elseif nb >= 3 && all(S.live_buf_brut(end-2:end)) && (mahal_v > 1.5 * seuil_m || cyber_v > 1.5 * S.res_base.seuil_cyber)
                 etat_code = 2; etat_txt = 'Alerte critique'; cause_txt = 'Anomalie multivariee confirmee';
             else
                 etat_code = 1; etat_txt = 'Vigilance'; cause_txt = 'Ecart statistique detecte';
@@ -835,8 +838,9 @@ function p = normaliser_payload_etat_courant(p_in)
 end
 
 function [ok_main, err_msg] = synchroniser_supabase_hybride(url, key, p_live, envoyer_histo)
-    persistent dernier_msg dernier_tic_w
+    persistent dernier_msg dernier_tic_w colonnes_absentes
     if isempty(dernier_msg), dernier_msg = ''; end
+    if isempty(colonnes_absentes), colonnes_absentes = {}; end
     p_norm = normaliser_payload_etat_courant(p_live);
     url_etat = [char(url) '/rest/v1/etat_courant_cri?on_conflict=id'];
     [ok_main, code_main, body_main] = envoyer_json_supabase( ...
@@ -857,9 +861,29 @@ function [ok_main, err_msg] = synchroniser_supabase_hybride(url, key, p_live, en
     % Insertion historique isolee : ne fait jamais echouer etat_courant_cri
     if envoyer_histo && ok_main
         p_histo = rmfield(p_norm, {'id', 'updated_at'});
+        for c_i = 1:numel(colonnes_absentes)
+            if isfield(p_histo, colonnes_absentes{c_i})
+                p_histo = rmfield(p_histo, colonnes_absentes{c_i});
+            end
+        end
         url_histo = [char(url) '/rest/v1/surveillance_serveur_cri'];
-        [ok_h, code_h, body_h] = envoyer_json_supabase( ...
-            'POST', url_histo, key, p_histo, 'return=minimal', 6);
+        n_avant = numel(colonnes_absentes);
+        % Auto-reparation : si la table n'a pas une colonne (PGRST204), on l'ecarte et on reessaie
+        for essai = 1:10
+            [ok_h, code_h, body_h] = envoyer_json_supabase( ...
+                'POST', url_histo, key, p_histo, 'return=minimal', 6);
+            tok = regexp(body_h, 'Could not find the ''(\w+)'' column', 'tokens', 'once');
+            if ok_h || isempty(tok) || ~isfield(p_histo, tok{1})
+                break;
+            end
+            colonnes_absentes{end+1} = tok{1}; %#ok<AGROW>
+            p_histo = rmfield(p_histo, tok{1});
+        end
+        if numel(colonnes_absentes) > n_avant
+            warning('DashboardServeurCRI:ColonnesAbsentes', '%s', ...
+                ['surveillance_serveur_cri : colonnes absentes ignorees (' strjoin(colonnes_absentes, ', ') ...
+                 '). Executez supabase_setup.sql pour les ajouter.']);
+        end
         if ~ok_h
             msg_h = sprintf('surveillance_serveur_cri HTTP %d : %s', code_h, body_h);
             warning('DashboardServeurCRI:SupabaseHisto', '%s', msg_h);
@@ -1029,7 +1053,11 @@ function ecrire_commande_web(url, key, data_mode, son_mode, scenario)
         'POST', [char(url) '/rest/v1/commande_serveur_cri?on_conflict=id'], ...
         key, payload, 'resolution=merge-duplicates,return=minimal', 10);
     if ~ok
-        warning('DashboardServeurCRI:SupabaseCmd', '%s', sprintf('commande_serveur_cri HTTP %d : %s', code, body));
+        msg_c = sprintf('commande_serveur_cri HTTP %d : %s', code, body);
+        if code == 404
+            msg_c = [msg_c ' -> table absente : executez supabase_setup.sql dans Supabase.'];
+        end
+        warning('DashboardServeurCRI:SupabaseCmd', '%s', msg_c);
     end
 end
 

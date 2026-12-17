@@ -87,7 +87,7 @@ function T_bench = benchmark_modeles_cri(publier_cloud)
     Faux_Positifs_pct = round([fp1; fp2; fp3], 2);
     AUC               = round([auc1; auc2; auc3], 3);
     Commentaires = { ...
-        'Capture les correlations physiques inter-capteurs en < 0.05 ms'; ...
+        sprintf('Capture les correlations physiques inter-capteurs en %.4f ms par mesure', ms1); ...
         'Bon compromis non-supervise mais sensible a la dimension latente'; ...
         'Ignore les correlations : detecte plus tard les pannes couplees'};
 
@@ -100,9 +100,10 @@ end
 
 function [avance_min, taux_det, taux_fp, auc_val] = evaluer_perf(t, s_sain, s_panne, seuil, idx0, t_crit)
     N = numel(t);
+    depasse = s_panne > seuil;
     conf = false(N, 1);
-    for i = 3:N
-        conf(i) = (s_panne(i) > seuil) && (s_panne(i-1) > seuil) && (s_panne(i-2) > seuil);
+    if N >= 3
+        conf(3:N) = depasse(3:N) & depasse(2:N-1) & depasse(1:N-2);   % 3 fenetres consecutives
     end
     idx_det = find(conf & ((1:N)' >= idx0), 1, 'first');
     if isempty(idx_det)
@@ -197,9 +198,22 @@ function publier_benchmark_supabase(T_bench)
             rows(i).commentaire            = T_bench.Commentaires{i};
         end
 
-        opts_post = weboptions('MediaType', 'application/json', 'RequestMethod', 'post', 'Timeout', 4, ...
-            'HeaderFields', {'apikey', KEY; 'Authorization', ['Bearer ' KEY]; 'Prefer', 'return=minimal'});
-        webwrite([URL '/rest/v1/benchmark_serveur_cri'], rows, opts_post);
+        % POST en octets bruts (meme methode que le dashboard, evite tout double encodage JSON)
+        json_bytes = unicode2native(jsonencode(rows), 'UTF-8');
+        headers_post = [ ...
+            matlab.net.http.HeaderField('apikey', KEY), ...
+            matlab.net.http.HeaderField('Authorization', ['Bearer ' KEY]), ...
+            matlab.net.http.HeaderField('Content-Type', 'application/json; charset=utf-8'), ...
+            matlab.net.http.HeaderField('Prefer', 'return=minimal')];
+        body = matlab.net.http.MessageBody();
+        body.Payload = json_bytes(:)';
+        req_post = matlab.net.http.RequestMessage('POST', headers_post, body);
+        resp_post = req_post.send([URL '/rest/v1/benchmark_serveur_cri'], http_opts);
+        code_post = double(resp_post.StatusCode);
+        if code_post < 200 || code_post >= 300
+            warning('benchmark_modeles_cri:InsertEchoue', ...
+                    'Insertion benchmark_serveur_cri HTTP %d.', code_post);
+        end
     catch ME
         warning('benchmark_modeles_cri:CloudError', ...
                 'Impossible de publier benchmark_serveur_cri : %s', ME.message);
